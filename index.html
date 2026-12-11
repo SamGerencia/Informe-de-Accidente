@@ -479,7 +479,7 @@ const blobAB64 = blob => new Promise((ok, mal) => {
 });
 const archivosDeInforme = reg => [
   ...(reg.fotos || []).map(x => b64aArchivo(x.datos, x.nombre)),
-  ...(reg.videos || []).map(v => new File([v.blob], v.nombre, { type: v.tipo })),
+  ...(reg.videos || []).map(v => new File([v.buf || v.blob], v.nombre, { type: v.tipo })),
 ];
 const faltaSubir = reg => !reg.hoja || (reg.videosSubidos || 0) < (reg.videos || []).length;
 
@@ -503,7 +503,7 @@ function sincronizar(alCambiar) {
         if (act && act.hoja) {
           for (let i = act.videosSubidos || 0; i < (act.videos || []).length; i++) {
             const v = act.videos[i];
-            const r = await enviarHoja({ accion: "video", folio: act.folio, numero: i + 1, nombre: v.nombre, tipo: v.tipo, datos: await blobAB64(v.blob) }, 240000);
+            const r = await enviarHoja({ accion: "video", folio: act.folio, numero: i + 1, nombre: v.nombre, tipo: v.tipo, datos: await blobAB64(v.buf ? new Blob([v.buf], { type: v.tipo }) : v.blob) }, 240000);
             if (!r || !r.ok) throw new Error((r && r.error) || "No se pudo subir el video");
             await idbActualizar(act.folio, { videosSubidos: i + 1, error: "" });
             alCambiar && alCambiar();
@@ -955,22 +955,36 @@ function App() {
         folio: fol, videosTotal: videos.length,
         fechaRegistro: ahora.toISOString()
       };
-      await idbGuardar({
+      // Los videos se guardan como datos en memoria (en Android, guardar el archivo de la galería tal cual falla)
+      const vids = [];
+      for (let i = 0; i < videos.length; i++) {
+        const v = videos[i];
+        try { vids.push({ nombre: nombreVideo(i, v.tipo, fol), tipo: v.tipo, buf: await v.blob.arrayBuffer() }); }
+        catch { notificar("error", `No se pudo leer el video ${i + 1}. Se guarda el informe sin ese video.`); }
+      }
+      const reg = {
         folio: fol, eco: f.eco.trim(), creado: ahora.toISOString(), creadoTxt: fechaCorta(ahora.toISOString()),
         texto: textoWhatsApp(fol),
         fotos: fotos.map((p, i) => ({ nombre: nombreFoto(i, fol), nombreHoja: `Eco_${f.eco.trim() || "SN"}_foto${i + 1}.jpg`, datos: p.base64 })),
-        videos: videos.map((v, i) => ({ nombre: nombreVideo(i, v.tipo, fol), tipo: v.tipo, blob: v.blob })),
-        datos, hoja: false, whatsapp: false, videosSubidos: 0
-      });
+        videos: vids,
+        datos: { ...datos, videosTotal: vids.length }, hoja: false, whatsapp: false, videosSubidos: 0
+      };
+      try { await idbGuardar(reg); }
+      catch (e) {
+        if (!vids.length) throw e;
+        // Respaldo: si el celular no tiene espacio para los videos, guarda el informe sin ellos
+        await idbGuardar({ ...reg, videos: [], datos: { ...datos, videosTotal: 0 } });
+        notificar("error", "No hubo espacio para guardar los videos. El informe se guardó sin ellos; envíalos directo por WhatsApp.");
+      }
       setFolio(fol);
       setGuardado(true);
       setCopiado(false);
       setEnvio(true);
       await refrescar();
       sincronizar(refrescar);
-    } catch {
+    } catch (e) {
       candado.current = false;
-      notificar("error", "No se pudo guardar en el celular. Revisa que tenga espacio libre e inténtalo de nuevo.");
+      notificar("error", `No se pudo guardar en el celular (${(e && e.name) || "error"}). Revisa que tenga espacio libre e inténtalo de nuevo.`);
     } finally { setEnviando(false); }
   };
 
