@@ -119,6 +119,74 @@ const prepararFoto = (archivo) => new Promise((ok, mal) => {
   img.onerror = () => { URL.revokeObjectURL(url); mal(new Error("Formato no compatible")); };
   img.src = url;
 });
+/* ---------- Videos: máx. 2, de 30 s, recortados y comprimidos en el celular ---------- */
+const MAX_VIDEOS = 2, MAX_SEG = 30;
+const VIDEO_LIGERO = 8 * 1048576;          // hasta 8 MB se adjunta tal cual
+const VIDEO_MAX_ORIGINAL = 20 * 1048576;   // si el celular no puede comprimir, se acepta el original hasta 20 MB
+const fmtSeg = s => { s = Math.max(0, Math.round(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+const leerDuracion = archivo => new Promise((ok, mal) => {
+  const v = document.createElement("video"); const u = URL.createObjectURL(archivo);
+  v.preload = "metadata"; v.muted = true; v.playsInline = true;
+  v.onloadedmetadata = () => { const d = v.duration; URL.revokeObjectURL(u); ok(isFinite(d) ? d : 0); };
+  v.onerror = () => { URL.revokeObjectURL(u); mal(new Error("video")); };
+  v.src = u;
+});
+const tipoGrabacion = () => {
+  if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) return "";
+  for (const t of ["video/mp4;codecs=avc1.42E01E,mp4a.40.2", "video/mp4", "video/webm;codecs=vp8,opus", "video/webm"])
+    try { if (MediaRecorder.isTypeSupported(t)) return t; } catch {}
+  return "";
+};
+// Vuelve a grabar el tramo elegido (inicio → inicio + duracion) a 480p y ~1 Mbps (≈4 MB por 30 s)
+async function comprimirVideo(archivo, inicio, duracion, alProgreso) {
+  const mime = tipoGrabacion(); if (!mime) throw new Error("sin-grabador");
+  const url = URL.createObjectURL(archivo);
+  const v = document.createElement("video"); v.playsInline = true; v.preload = "auto"; v.src = url;
+  let ac = null, flujo = null, rec = null, alto = false, reloj = null;
+  try {
+    await new Promise((ok, mal) => { v.onloadedmetadata = ok; v.onerror = () => mal(new Error("video")); });
+    const w0 = v.videoWidth || 640, h0 = v.videoHeight || 360;
+    const esc = Math.min(1, 854 / Math.max(w0, h0), 480 / Math.min(w0, h0));
+    const c = document.createElement("canvas");
+    c.width = Math.max(2, Math.round(w0 * esc / 2) * 2); c.height = Math.max(2, Math.round(h0 * esc / 2) * 2);
+    const ctx = c.getContext("2d");
+    flujo = c.captureStream(25);
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      ac = new AC(); if (ac.state === "suspended") await ac.resume();
+      const src = ac.createMediaElementSource(v), dst = ac.createMediaStreamDestination();
+      src.connect(dst); dst.stream.getAudioTracks().forEach(t => flujo.addTrack(t));
+    } catch {}
+    rec = new MediaRecorder(flujo, { mimeType: mime, videoBitsPerSecond: 1000000, audioBitsPerSecond: 64000 });
+    const partes = []; rec.ondataavailable = e => { if (e.data && e.data.size) partes.push(e.data); };
+    const termino = new Promise(ok => { rec.onstop = ok; });
+    v.currentTime = inicio;
+    await new Promise(ok => { v.onseeked = ok; setTimeout(ok, 3000); });
+    ctx.drawImage(v, 0, 0, c.width, c.height);
+    const detener = () => { if (alto) return; alto = true; try { v.pause(); } catch {} if (rec.state !== "inactive") rec.stop(); };
+    rec.start(1000);
+    try { await v.play(); } catch { v.muted = true; await v.play(); }
+    reloj = setTimeout(detener, (duracion + 8) * 1000);
+    v.onended = detener;
+    const dibujar = () => {
+      if (alto) return;
+      ctx.drawImage(v, 0, 0, c.width, c.height);
+      const t = v.currentTime - inicio;
+      alProgreso && alProgreso(Math.min(1, Math.max(0, t / duracion)));
+      if (t >= duracion) { detener(); return; }
+      requestAnimationFrame(dibujar);
+    };
+    requestAnimationFrame(dibujar);
+    await termino;
+    const tipo = mime.split(";")[0];
+    return { blob: new Blob(partes, { type: tipo }), tipo };
+  } finally {
+    clearTimeout(reloj);
+    try { flujo && flujo.getTracks().forEach(t => t.stop()); } catch {}
+    try { ac && ac.close(); } catch {}
+    URL.revokeObjectURL(url);
+  }
+}
 const pad = n => String(n).padStart(2,"0");
 const MINUTOS_DIA = Array.from({length:1440}, (_,i) => `${pad(Math.floor(i/60))}:${pad(i%60)}`);
 const HORAS = Array.from({length:24}, (_,i)=>pad(i));
@@ -276,18 +344,26 @@ function SelectorFecha({ value, onChange }) {
 /* ---------- Conexión con la hoja ---------- */
 const ENLACE_APP = location.origin + location.pathname;
 const enlaceConcluir = folio => `${ENLACE_APP}?folio=${encodeURIComponent(folio)}`;
-async function enviarHoja(datos) {
-  const r = await fetch(SHEETS_URL, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(datos) });
-  return r.json();
+async function enviarHoja(datos, ms = 60000) {
+  const c = new AbortController(); const t = setTimeout(() => c.abort(), ms);
+  try {
+    const r = await fetch(SHEETS_URL, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(datos), signal: c.signal });
+    return await r.json();
+  } finally { clearTimeout(t); }
 }
 async function consultarHoja(params) {
   const r = await fetch(SHEETS_URL + "?" + new URLSearchParams(params).toString());
   return r.json();
 }
+// Folio nuevo: ACC-<Eco>-<ddmmaa>-<hhmm> (se genera en el celular, con o sin internet)
+// Folio anterior: ACC-0001 (se sigue aceptando para concluir los informes que ya existen)
 const normalizarFolio = s => {
-  const m = String(s).trim().match(/^acc[\s-]*(\d+)$/i);
+  const t = String(s).trim().toUpperCase().replace(/\s+/g, "");
+  if (/^ACC-[A-Z0-9]+-\d{6}-\d{4}[A-Z]?$/.test(t)) return t;
+  const m = t.match(/^ACC-?(\d+)$/);
   return m ? "ACC-" + m[1].padStart(4, "0") : "";
 };
+const ecoClave = eco => String(eco || "").toUpperCase().replace(/[^A-Z0-9]/g, "") || "SN";
 
 /* ---------- Compartir / copiar texto ---------- */
 async function copiarTexto(t) {
@@ -307,7 +383,7 @@ async function compartirTexto(t, archivos, notificar) {
       try { await navigator.share({ files: archivos, text: t }); notificar("ok", "Si el texto no aparece en WhatsApp, pégalo: ya está copiado."); return; }
       catch (e) { if (e && e.name === "AbortError") return; }
     }
-    notificar("error", "Este navegador no puede enviar fotos directamente. El texto se copió; adjunta las fotos en WhatsApp.");
+    notificar("error", "Este navegador no puede enviar fotos o videos directamente. El texto se copió; adjúntalos en WhatsApp.");
   } else if (navigator.share) {
     try { await navigator.share({ text: t }); return; }
     catch (e) { if (e && e.name === "AbortError") return; }
@@ -326,7 +402,7 @@ async function enviarWhatsApp(t, archivos, notificar) {
       try { await navigator.share({ files: archivos, text: t }); notificar("ok", "Si el texto no aparece en WhatsApp, pégalo: ya está copiado."); return true; }
       catch (e) { if (e && e.name === "AbortError") return false; }
     }
-    notificar("error", "Este navegador no puede enviar fotos directamente. El texto se copió; adjunta las fotos en WhatsApp.");
+    notificar("error", "Este navegador no puede enviar fotos o videos directamente. El texto se copió; adjúntalos en WhatsApp.");
   } else if (navigator.share) {
     try { await navigator.share({ text: t }); return true; }
     catch (e) { if (e && e.name === "AbortError") return false; }
@@ -338,24 +414,133 @@ async function enviarWhatsApp(t, archivos, notificar) {
   return true;
 }
 
-/* ---------- Respaldo de informes guardados pero sin enviar ---------- */
-const CLAVE_PEND = "pendientes_informe_accidente_v1";
-const leerPend = () => { try { return JSON.parse(localStorage.getItem(CLAVE_PEND) || "[]") || []; } catch { return []; } };
-const escribirPend = lista => {
-  try { localStorage.setItem(CLAVE_PEND, JSON.stringify(lista)); }
-  catch { try { localStorage.setItem(CLAVE_PEND, JSON.stringify(lista.map(p => ({ ...p, fotos: [] })))); } catch {} }
+/* ---------- Informes guardados en el celular (funciona sin internet) ---------- */
+const DB_NOMBRE = "informe_accidente", DB_TABLA = "informes";
+let _db = null;
+const abrirDB = () => _db || (_db = new Promise((ok, mal) => {
+  const r = indexedDB.open(DB_NOMBRE, 1);
+  r.onupgradeneeded = () => r.result.createObjectStore(DB_TABLA, { keyPath: "folio" });
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => { _db = null; mal(r.error); };
+}));
+const idb = async (modo, fn) => {
+  const db = await abrirDB();
+  return new Promise((ok, mal) => {
+    const t = db.transaction(DB_TABLA, modo); let res;
+    const q = fn(t.objectStore(DB_TABLA)); if (q) q.onsuccess = () => { res = q.result; };
+    t.oncomplete = () => ok(res); t.onerror = () => mal(t.error); t.onabort = () => mal(t.error);
+  });
 };
-const agregarPend = p => escribirPend([...leerPend().filter(x => x.id !== p.id), p]);
-const quitarPend = id => escribirPend(leerPend().filter(x => x.id !== id));
-const b64aArchivo = (b64, nombre) => {
+const idbTodos = () => idb("readonly", s => s.getAll());
+const idbLeer = folio => idb("readonly", s => s.get(folio));
+const idbGuardar = reg => idb("readwrite", s => s.put(reg));
+const idbBorrar = folio => idb("readwrite", s => s.delete(folio));
+const idbActualizar = async (folio, cambios) => {
+  const r = await idbLeer(folio); if (!r) return null;
+  const n = { ...r, ...cambios }; await idbGuardar(n); return n;
+};
+const fechaCorta = iso => { try { return new Date(iso).toLocaleString("es-MX", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) + " hrs"; } catch { return ""; } };
+
+// Genera el folio en el celular; si ya existe uno igual en este celular agrega una letra (A, B…)
+async function generarFolio(eco, d = new Date()) {
+  const p2 = n => String(n).padStart(2, "0");
+  const base = `ACC-${ecoClave(eco)}-${p2(d.getDate())}${p2(d.getMonth() + 1)}${String(d.getFullYear()).slice(-2)}-${p2(d.getHours())}${p2(d.getMinutes())}`;
+  let folio = base, i = 0;
+  while (await idbLeer(folio)) folio = base + "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i++];
+  return folio;
+}
+
+// Pasa los respaldos de la versión anterior (ya estaban en la hoja) al nuevo almacenamiento
+const CLAVE_PEND = "pendientes_informe_accidente_v1";
+async function migrarRespaldoAnterior() {
+  let lista = [];
+  try { lista = JSON.parse(localStorage.getItem(CLAVE_PEND) || "[]") || []; } catch {}
+  if (!lista.length) return;
+  for (const p of lista) {
+    if (await idbLeer(p.id)) continue;
+    const m = String(p.fecha || "").match(/(\d{1,2})\/(\d{1,2})\/(\d{4}),?\s+(\d{1,2}):(\d{2})/);
+    const creado = (m ? new Date(+m[3], +m[2] - 1, +m[1], +m[4], +m[5]) : new Date()).toISOString();
+    await idbGuardar({ folio: p.id, eco: p.eco || "", creado, creadoTxt: p.fecha || "", texto: p.texto || "",
+      fotos: (p.fotos || []).map(x => ({ nombre: x.nombre, datos: x.datos })), videos: [], datos: null,
+      hoja: true, whatsapp: false, videosSubidos: 0 });
+  }
+  try { localStorage.removeItem(CLAVE_PEND); } catch {}
+}
+
+const b64aArchivo = (b64, nombre, tipo = "image/jpeg") => {
   const bin = atob(b64); const u = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
-  return new File([u], nombre, { type: "image/jpeg" });
+  return new File([u], nombre, { type: tipo });
 };
+const blobAB64 = blob => new Promise((ok, mal) => {
+  const r = new FileReader();
+  r.onload = () => ok(String(r.result).split(",")[1] || ""); r.onerror = () => mal(r.error);
+  r.readAsDataURL(blob);
+});
+const archivosDeInforme = reg => [
+  ...(reg.fotos || []).map(x => b64aArchivo(x.datos, x.nombre)),
+  ...(reg.videos || []).map(v => new File([v.blob], v.nombre, { type: v.tipo })),
+];
+const faltaSubir = reg => !reg.hoja || (reg.videosSubidos || 0) < (reg.videos || []).length;
+
+/* ---------- Subida automática a la hoja cuando hay conexión ---------- */
+let _sincronizando = null;
+function sincronizar(alCambiar) {
+  if (_sincronizando) return _sincronizando;
+  _sincronizando = (async () => {
+    if (!SHEETS_URL || navigator.onLine === false) return;
+    const lista = (await idbTodos()).filter(faltaSubir).sort((a, b) => String(a.creado).localeCompare(String(b.creado)));
+    for (const reg of lista) {
+      try {
+        if (!reg.hoja && reg.datos) {
+          const fotos = (reg.fotos || []).map(x => ({ nombre: x.nombreHoja || x.nombre, tipo: "image/jpeg", datos: x.datos }));
+          const r = await enviarHoja({ ...reg.datos, accion: "registrar", folio: reg.folio, fotos }, 90000);
+          if (!r || !r.ok) throw new Error((r && r.error) || "No se pudo registrar");
+          await idbActualizar(reg.folio, { hoja: true, hojaEn: new Date().toISOString(), datos: null, error: "" });
+          alCambiar && alCambiar();
+        }
+        const act = await idbLeer(reg.folio);
+        if (act && act.hoja) {
+          for (let i = act.videosSubidos || 0; i < (act.videos || []).length; i++) {
+            const v = act.videos[i];
+            const r = await enviarHoja({ accion: "video", folio: act.folio, numero: i + 1, nombre: v.nombre, tipo: v.tipo, datos: await blobAB64(v.blob) }, 240000);
+            if (!r || !r.ok) throw new Error((r && r.error) || "No se pudo subir el video");
+            await idbActualizar(act.folio, { videosSubidos: i + 1, error: "" });
+            alCambiar && alCambiar();
+          }
+        }
+      } catch (e) {
+        await idbActualizar(reg.folio, { error: String((e && e.message) || e), intentoEn: new Date().toISOString() }).catch(() => {});
+        break; // sin conexión o conexión débil: se reintenta solo más tarde
+      }
+    }
+    // Limpieza: informes completos con más de 15 días se borran del celular (ya están en la hoja y en WhatsApp)
+    const limite = Date.now() - 15 * 864e5;
+    for (const r of await idbTodos()) if (r.whatsapp && !faltaSubir(r) && new Date(r.creado).getTime() < limite) await idbBorrar(r.folio);
+  })().catch(() => {}).finally(() => { _sincronizando = null; alCambiar && alCambiar(); });
+  return _sincronizando;
+}
 
 const Spinner = ({ cls = "h-5 w-5" }) => (
   <svg className={cls + " animate-spin"} viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" strokeOpacity=".3" strokeWidth="3"/><path d="M21 12a9 9 0 00-9-9" stroke="currentColor" strokeWidth="3" strokeLinecap="round"/></svg>
 );
+
+
+const Marca = ({ ok, si, no }) => (
+  <span className={"flex items-center gap-1.5 text-xs font-semibold " + (ok ? "text-esmeralda-600" : "text-amber-700")}>
+    <span className={"grid h-4 w-4 shrink-0 place-items-center rounded-full text-[10px] text-white " + (ok ? "bg-esmeralda-600" : "bg-amber-400")}>{ok ? "✓" : "…"}</span>{ok ? si : no}
+  </span>
+);
+const EstadoInforme = ({ reg }) => {
+  const nv = (reg.videos || []).length, sv = reg.videosSubidos || 0;
+  return (
+    <div className="mt-1.5 space-y-1">
+      <Marca ok={reg.whatsapp} si={`Enviado por WhatsApp${reg.whatsappEn ? " · " + fechaCorta(reg.whatsappEn) : ""}`} no="Falta enviarlo por WhatsApp" />
+      <Marca ok={reg.hoja} si="Subido a la hoja" no="Pendiente de subir a la hoja (se sube solo con conexión)" />
+      {nv > 0 && <Marca ok={sv >= nv} si={`Video${nv > 1 ? "s" : ""} subido${nv > 1 ? "s" : ""} a Drive`} no={`Videos subidos: ${sv} de ${nv}`} />}
+    </div>
+  );
+};
 
 /* ---------- Pantalla: Concluir siniestro ---------- */
 function Concluir({ folioInicial, notificar }) {
@@ -370,13 +555,18 @@ function Concluir({ folioInicial, notificar }) {
 
   const buscar = async (valor) => {
     const q = String(valor ?? busqueda).trim();
-    if (!q) { notificar("error", "Escribe el folio (ej. ACC-0001) o el número Eco."); return; }
+    if (!q) { notificar("error", "Escribe el folio (ej. ACC-9651-101226-1432) o el número Eco."); return; }
     if (!SHEETS_URL) { notificar("error", "Falta conectar la hoja de Google Sheets."); return; }
     const folio = normalizarFolio(q);
+    if (navigator.onLine === false) { notificar("error", "Para concluir se necesita conexión a internet."); return; }
     setBuscando(true); setInf(null); setLista(null); setTexto("");
     try {
       const r = await consultarHoja(folio ? { folio } : { eco: q });
-      if (!r.ok) { notificar("error", r.error || "No se encontró."); return; }
+      if (!r.ok) {
+        const local = folio ? await idbLeer(folio).catch(() => null) : null;
+        notificar("error", local && !local.hoja ? "Este informe todavía no se sube a la hoja. Se podrá concluir cuando haya conexión." : (r.error || "No se encontró."));
+        return;
+      }
       if (r.informe) setInf(r.informe);
       else if (!r.informes.length) notificar("error", `No hay informes del Eco ${q}.`);
       else if (r.informes.length === 1) setInf(r.informes[0]);
@@ -416,7 +606,7 @@ function Concluir({ folioInicial, notificar }) {
       <section className="space-y-3 rounded-3xl bg-white/80 p-5 shadow-lg ring-1 ring-pino-900/5">
         <label className="text-[13px] font-semibold text-pino-900">Folio o número Eco</label>
         <div className="flex gap-2">
-          <input className={inputCls + " uppercase"} placeholder="Ej. ACC-0001 o 14516" value={busqueda}
+          <input className={inputCls + " uppercase"} placeholder="Folio o número Eco (ej. 14516)" value={busqueda}
             onChange={e=>setBusqueda(e.target.value)} onKeyDown={e=>{ if (e.key==="Enter") buscar(); }} />
           <button type="button" onClick={()=>buscar()} disabled={buscando}
             className="flex shrink-0 items-center gap-1.5 rounded-xl bg-pino-900 px-4 text-sm font-semibold text-white shadow-sm hover:bg-pino-800 disabled:opacity-60">
@@ -521,10 +711,47 @@ function App() {
   const [envio, setEnvio] = useState(false);        // ventana "falta enviarlo" después de guardar
   const [enviado, setEnviado] = useState(false);
   const [copiado, setCopiado] = useState(false);
-  const [pendientes, setPendientes] = useState(() => leerPend());
-  const [verPendientes, setVerPendientes] = useState(() => leerPend().length > 0);
+  const [informes, setInformes] = useState([]);        // informes guardados en este celular
+  const [verPendientes, setVerPendientes] = useState(false);
+  const [verInformes, setVerInformes] = useState(false);
+  const [duplicado, setDuplicado] = useState(null);     // aviso: ya hay un informe de la misma unidad hoy
+  const [reenvio, setReenvio] = useState(null);         // aviso: este informe ya se envió por WhatsApp
+  const [enLinea, setEnLinea] = useState(navigator.onLine !== false);
+  const [subiendo, setSubiendo] = useState(false);
+  const [videos, setVideos] = useState([]);
+  const [recorte, setRecorte] = useState(null);
+  const [procVideo, setProcVideo] = useState(null);
+  const entradaVideos = useRef(null);
+  const refrescar = async () => { try { setInformes(await idbTodos()); } catch {} };
+  const subirAhora = () => {
+    if (navigator.onLine === false) { notificar("error", "Sin conexión. Se subirán solos cuando haya señal."); return; }
+    setSubiendo(true); sincronizar(refrescar).finally(() => setSubiendo(false));
+  };
+  const porFecha = (a, b) => String(b.creado).localeCompare(String(a.creado));
+  const pendientes = informes.filter(x => !x.whatsapp).sort(porFecha);
+  const porSubir = informes.filter(faltaSubir);
+  const regActual = informes.find(x => x.folio === folio);
   const folioUrl = useMemo(() => normalizarFolio(new URLSearchParams(location.search).get("folio") || ""), []);
   const [modo, setModo] = useState(folioUrl ? "concluir" : "aviso");
+  useEffect(() => {
+    let vivo = true;
+    (async () => {
+      try { await migrarRespaldoAnterior(); } catch {}
+      try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch {}
+      const l = await idbTodos().catch(() => []);
+      if (!vivo) return;
+      setInformes(l);
+      if (!folioUrl && l.some(x => !x.whatsapp)) setVerPendientes(true);
+      sincronizar(refrescar);
+    })();
+    const enl = () => { setEnLinea(true); sincronizar(refrescar); };
+    const fue = () => setEnLinea(false);
+    const vis = () => { if (document.visibilityState === "visible") sincronizar(refrescar); };
+    window.addEventListener("online", enl); window.addEventListener("offline", fue);
+    document.addEventListener("visibilitychange", vis);
+    const t = setInterval(() => sincronizar(refrescar), 60000);
+    return () => { vivo = false; clearInterval(t); window.removeEventListener("online", enl); window.removeEventListener("offline", fue); document.removeEventListener("visibilitychange", vis); };
+  }, []);
   const cambiarModo = m => { setModo(m); if (location.search) history.replaceState(null, "", location.pathname); window.scrollTo(0, 0); };
   const set = (k, v) => setF(p => ({ ...p, [k]: v }));
   const notificar = (tipo, texto) => { setAviso({ tipo, texto }); clearTimeout(window.__t); window.__t = setTimeout(()=>setAviso(null), 3800); };
@@ -583,6 +810,7 @@ function App() {
     ["Autoridad que interviene:", autoridad],
     ["Número de Siniestro:", siniestro],
     ...(fotos.length ? [["Fotografías:", `${fotos.length} adjunta${fotos.length > 1 ? "s" : ""}`]] : []),
+    ...(videos.length ? [["Videos:", `${videos.length} adjunto${videos.length > 1 ? "s" : ""}`]] : []),
   ];
 
   const textoWhatsApp = (fol = folio) =>
@@ -627,8 +855,9 @@ function App() {
   // Candado: mínimo 1 fotografía como evidencia
   if (procesandoFotos) faltantes["11"] = "Espera a que terminen de cargarse las fotografías";
   else if (fotos.length === 0) faltantes["11"] = "Agrega al menos 1 fotografía como evidencia";
-  if (!autoridad) faltantes["12"] = "Captura la autoridad que interviene o pon N/A";
-  if (!siniestro) faltantes["13"] = "Captura el número de siniestro o pon N/A";
+  if (procVideo) faltantes["12"] = "Espera a que termine de procesarse el video";
+  if (!autoridad) faltantes["13"] = "Captura la autoridad que interviene o pon N/A";
+  if (!siniestro) faltantes["14"] = "Captura el número de siniestro o pon N/A";
   const numFaltantes = Object.keys(faltantes).length;
 
   const validar = () => {
@@ -669,65 +898,118 @@ function App() {
   const quitarFoto = id => setFotos(prev => { const p = prev.find(x => x.id === id); if (p) URL.revokeObjectURL(p.url); return prev.filter(x => x.id !== id); });
 
   const nombreFoto = (i, fol = folio) => `${fol}_Eco_${f.eco.trim() || "SN"}_foto${i + 1}.jpg`;
-  const archivosFotos = () => fotos.map((p, i) => new File([p.blob], nombreFoto(i), { type: "image/jpeg" }));
+  const extVideo = t => /webm/.test(t) ? "webm" : /quicktime/.test(t) ? "mov" : "mp4";
+  const nombreVideo = (i, tipo, fol = folio) => `${fol}_Eco_${f.eco.trim() || "SN"}_video${i + 1}.${extVideo(tipo)}`;
 
-  // Envía el informe actual; si se abrió WhatsApp se quita de pendientes
-  const enviarActual = async () => {
+  const marcarEnviado = async id => {
+    await idbActualizar(id, { whatsapp: true, whatsappEn: new Date().toISOString() }).catch(() => {});
+    const l = await idbTodos().catch(() => informes); setInformes(l);
+    if (!l.some(x => !x.whatsapp)) setVerPendientes(false);
+    if (id === folio) { setEnviado(true); setEnvio(false); }
+  };
+  // Abre WhatsApp con el texto, las fotos y los videos (no necesita internet de la app)
+  const enviarRegistro = async reg => {
+    if (await enviarWhatsApp(reg.texto, archivosDeInforme(reg), notificar)) await marcarEnviado(reg.folio);
+  };
+  // Si ya se envió, primero pregunta para evitar duplicados en el grupo
+  const enviarPendiente = reg => reg.whatsapp ? setReenvio(reg) : enviarRegistro(reg);
+  const enviarActual = () => {
     if (!exigirGuardado()) return;
-    const ok = await enviarWhatsApp(textoWhatsApp(), archivosFotos(), notificar);
-    if (ok) { quitarPend(folio); setPendientes(leerPend()); setEnviado(true); setEnvio(false); }
+    if (!regActual) { notificar("error", "No se encontró el informe en el celular."); return; }
+    enviarPendiente(regActual);
   };
   const copiarActual = async () => {
     if (!exigirGuardado()) return;
-    if (await copiarTexto(textoWhatsApp())) { setCopiado(true); notificar("ok", "Copiado. Pégalo en WhatsApp."); }
+    if (await copiarTexto(regActual ? regActual.texto : textoWhatsApp())) { setCopiado(true); notificar("ok", "Copiado. Pégalo en WhatsApp."); }
     else notificar("error", "No se pudo copiar automáticamente.");
   };
-  const marcarEnviado = id => { quitarPend(id); const l = leerPend(); setPendientes(l); if (!l.length) setVerPendientes(false); if (id === folio) { setEnviado(true); setEnvio(false); } };
-  const enviarPendiente = async p => {
-    const archivos = (p.fotos || []).map(x => b64aArchivo(x.datos, x.nombre));
-    if (await enviarWhatsApp(p.texto, archivos, notificar)) marcarEnviado(p.id);
-  };
 
-  const guardar = async () => {
+  // Guarda primero en el celular (con o sin internet); la hoja se actualiza sola al haber conexión
+  const guardar = async (confirmado = false) => {
     if (candado.current || guardado) { notificar("error", "Este informe ya se guardó. Limpia el formulario para capturar uno nuevo."); return; }
     if (!validar()) return;
-    if (!SHEETS_URL) { notificar("error", "Falta conectar la hoja de Google Sheets (URL del Apps Script)."); return; }
+    if (!confirmado) {
+      const hoy = new Date().toDateString();
+      const previos = informes.filter(x => ecoClave(x.eco) === ecoClave(f.eco) && new Date(x.creado).toDateString() === hoy).sort(porFecha);
+      if (previos.length) { setDuplicado(previos[0]); return; }
+    }
+    setDuplicado(null);
     candado.current = true;
     setEnviando(true);
-    const datos = {
-      eco: f.eco.trim(), linea, operador1: op1Txt, operador2: f.conOperador2 ? op2Txt : "",
-      nombreOperador1: f.operador.trim(), claveOperador1: f.claveOp1.trim(),
-      nombreOperador2: f.conOperador2 ? f.operador2.trim() : "", claveOperador2: f.conOperador2 ? f.claveOp2.trim() : "",
-      horario: f.horario, corrida: f.corrida.trim(), horarioCorrida,
-      tipoAccidente: tipo,
-      pasajerosSinLesiones: f.pax.sinLesiones ?? "", pasajerosLesionados: f.pax.lesionados ?? "", pasajerosFinados: f.pax.finados ?? "",
-      pasajerosTotal: f.paxTotal, estadoOperador1: f.estOp1, estadoOperador2: f.conOperador2 ? f.estOp2 : "", estadoOperadores: estOpTxt, totalPersonas: hayResumen ? totalPersonas : "", totalSinLesiones: porEstado[0][1], totalLesionados: porEstado[1][1], totalFinados: porEstado[2][1], totalPersonasTexto: totalTxt, pasajeros: paxTxt, fechaAccidente: fechaTxt, horaAccidente: horaTxt, fechaHoraAccidente: fechaHora,
-      ubicacion: f.ubicacion.trim(), coordenadas: coordsOk ? coordsOk.txt : "",
-      mapa: coordsOk ? `https://maps.google.com/?q=${coordsOk.lat},${coordsOk.lng}` : "",
-      atiende: f.atiende, base: f.base,
-      observaciones: f.observaciones.trim(),
-      autoridad, numeroSiniestro: siniestro,
-      fotos: fotos.map((p, i) => ({ nombre: `Eco_${f.eco.trim() || "SN"}_foto${i + 1}.jpg`, tipo: "image/jpeg", datos: p.base64 })),
-      fechaRegistro: new Date().toISOString()
-    };
     try {
-      const r = await enviarHoja(datos);
-      if (!r || !r.ok || !r.folio) throw new Error((r && r.error) || "sin folio");
-      setFolio(r.folio);
+      const ahora = new Date();
+      const fol = await generarFolio(f.eco, ahora);
+      const datos = {
+        eco: f.eco.trim(), linea, operador1: op1Txt, operador2: f.conOperador2 ? op2Txt : "",
+        nombreOperador1: f.operador.trim(), claveOperador1: f.claveOp1.trim(),
+        nombreOperador2: f.conOperador2 ? f.operador2.trim() : "", claveOperador2: f.conOperador2 ? f.claveOp2.trim() : "",
+        horario: f.horario, corrida: f.corrida.trim(), horarioCorrida,
+        tipoAccidente: tipo,
+        pasajerosSinLesiones: f.pax.sinLesiones ?? "", pasajerosLesionados: f.pax.lesionados ?? "", pasajerosFinados: f.pax.finados ?? "",
+        pasajerosTotal: f.paxTotal, estadoOperador1: f.estOp1, estadoOperador2: f.conOperador2 ? f.estOp2 : "", estadoOperadores: estOpTxt, totalPersonas: hayResumen ? totalPersonas : "", totalSinLesiones: porEstado[0][1], totalLesionados: porEstado[1][1], totalFinados: porEstado[2][1], totalPersonasTexto: totalTxt, pasajeros: paxTxt, fechaAccidente: fechaTxt, horaAccidente: horaTxt, fechaHoraAccidente: fechaHora,
+        ubicacion: f.ubicacion.trim(), coordenadas: coordsOk ? coordsOk.txt : "",
+        mapa: coordsOk ? `https://maps.google.com/?q=${coordsOk.lat},${coordsOk.lng}` : "",
+        atiende: f.atiende, base: f.base,
+        observaciones: f.observaciones.trim(),
+        autoridad, numeroSiniestro: siniestro,
+        folio: fol, videosTotal: videos.length,
+        fechaRegistro: ahora.toISOString()
+      };
+      await idbGuardar({
+        folio: fol, eco: f.eco.trim(), creado: ahora.toISOString(), creadoTxt: fechaCorta(ahora.toISOString()),
+        texto: textoWhatsApp(fol),
+        fotos: fotos.map((p, i) => ({ nombre: nombreFoto(i, fol), nombreHoja: `Eco_${f.eco.trim() || "SN"}_foto${i + 1}.jpg`, datos: p.base64 })),
+        videos: videos.map((v, i) => ({ nombre: nombreVideo(i, v.tipo, fol), tipo: v.tipo, blob: v.blob })),
+        datos, hoja: false, whatsapp: false, videosSubidos: 0
+      });
+      setFolio(fol);
       setGuardado(true);
-      // Respaldo en el celular por si cierran la app sin enviarlo
-      agregarPend({ id: r.folio, eco: f.eco.trim(), fecha: new Date().toLocaleString("es-MX"), texto: textoWhatsApp(r.folio),
-        fotos: fotos.map((p, i) => ({ nombre: nombreFoto(i, r.folio), datos: p.base64 })) });
-      setPendientes(leerPend());
       setCopiado(false);
       setEnvio(true);
+      await refrescar();
+      sincronizar(refrescar);
     } catch {
       candado.current = false;
-      notificar("error", "No se pudo guardar. Revisa tu conexión e inténtalo de nuevo.");
+      notificar("error", "No se pudo guardar en el celular. Revisa que tenga espacio libre e inténtalo de nuevo.");
     } finally { setEnviando(false); }
   };
 
-  const limpiar = () => { fotos.forEach(p => URL.revokeObjectURL(p.url)); setFotos([]); setF(INICIAL); setIntento(false); setGuardado(false); setFolio(""); setEnviado(false); setCopiado(false); setEnvio(false); candado.current = false; setConfirmar(false); notificar("ok", "Formulario limpio. Listo para un nuevo reporte."); };
+  /* ---------- Videos ---------- */
+  const agregarListo = v => setVideos(p => [...p, { ...v, id: Math.random().toString(36).slice(2), url: URL.createObjectURL(v.blob) }].slice(0, MAX_VIDEOS));
+  const procesarVideo = async (archivo, inicio, duracion, durOriginal) => {
+    setProcVideo({ p: 0 });
+    try {
+      const r = await comprimirVideo(archivo, inicio, Math.min(duracion, MAX_SEG), p => setProcVideo({ p }));
+      if (!r.blob || r.blob.size < 2000) throw new Error("vacío");
+      agregarListo({ blob: r.blob, tipo: r.tipo, dur: Math.min(duracion, MAX_SEG) });
+      notificar("ok", `Video listo (${(r.blob.size / 1048576).toFixed(1)} MB).`);
+    } catch {
+      if (durOriginal && durOriginal <= MAX_SEG + 0.5 && archivo.size <= VIDEO_MAX_ORIGINAL) {
+        agregarListo({ blob: archivo, tipo: archivo.type || "video/mp4", dur: durOriginal });
+        notificar("ok", "Se adjuntó el video original (este celular no pudo comprimirlo).");
+      } else notificar("error", "Este celular no pudo recortar el video. Recórtalo a 30 s en tu galería y vuelve a adjuntarlo.");
+    } finally { setProcVideo(null); }
+  };
+  const agregarVideo = async lista => {
+    const a = Array.from(lista || [])[0];
+    if (entradaVideos.current) entradaVideos.current.value = "";
+    if (!a) return;
+    if (videos.length >= MAX_VIDEOS) { notificar("error", `Solo se permiten ${MAX_VIDEOS} videos.`); return; }
+    const dur = await leerDuracion(a).catch(() => 0);
+    if (dur > MAX_SEG + 0.5) { setRecorte({ archivo: a, url: URL.createObjectURL(a), dur, inicio: 0 }); return; }
+    if (dur && a.size <= VIDEO_LIGERO) { agregarListo({ blob: a, tipo: a.type || "video/mp4", dur }); return; }
+    procesarVideo(a, 0, dur || MAX_SEG, dur);
+  };
+  const usarRecorte = () => {
+    const r = recorte; if (!r) return;
+    URL.revokeObjectURL(r.url); setRecorte(null);
+    notificar("ok", "Video demasiado largo: se tomaron los 30 segundos que elegiste.");
+    procesarVideo(r.archivo, r.inicio, MAX_SEG, r.dur);
+  };
+  const cancelarRecorte = () => { if (recorte) URL.revokeObjectURL(recorte.url); setRecorte(null); };
+  const quitarVideo = id => setVideos(prev => { const v = prev.find(x => x.id === id); if (v) URL.revokeObjectURL(v.url); return prev.filter(x => x.id !== id); });
+
+  const limpiar = () => { fotos.forEach(p => URL.revokeObjectURL(p.url)); setFotos([]); videos.forEach(v => URL.revokeObjectURL(v.url)); setVideos([]); setF(INICIAL); setIntento(false); setGuardado(false); setFolio(""); setEnviado(false); setCopiado(false); setEnvio(false); candado.current = false; setConfirmar(false); notificar("ok", "Formulario limpio. Listo para un nuevo reporte."); };
 
   const togglePax = k => setF(p => ({ ...p, pax: { ...p.pax, [k]: p.pax[k] === null ? "" : null } }));
 
@@ -754,11 +1036,25 @@ function App() {
         </div>
 
         {modo === "concluir" ? <Concluir folioInicial={folioUrl} notificar={notificar} /> : (<>
+        {!enLinea && (
+          <div className="flex items-center gap-3 rounded-2xl bg-pino-900 px-4 py-3 text-white">
+            <span className="text-lg">📵</span>
+            <span className="text-xs leading-snug"><b className="block text-sm">Sin conexión</b>Puedes llenar y enviar por WhatsApp. El informe se guarda en el celular y se sube solo a la hoja cuando haya señal.</span>
+          </div>
+        )}
         {pendientes.length > 0 && (
           <button type="button" onClick={()=>setVerPendientes(true)}
             className="flex w-full items-center gap-3 rounded-2xl bg-amber-50 px-4 py-3 text-left ring-2 ring-amber-400">
             <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-amber-400 text-lg font-bold text-white">!</span>
-            <span className="text-sm text-amber-900"><b>{pendientes.length === 1 ? "Tienes 1 informe sin enviar" : `Tienes ${pendientes.length} informes sin enviar`}</b><span className="block text-xs">Toca aquí para enviarlo por WhatsApp.</span></span>
+            <span className="text-sm text-amber-900"><b>{pendientes.length === 1 ? "Tienes 1 informe sin enviar por WhatsApp" : `Tienes ${pendientes.length} informes sin enviar por WhatsApp`}</b><span className="block text-xs">Toca aquí para enviarlo.</span></span>
+          </button>
+        )}
+        {informes.length > 0 && (
+          <button type="button" onClick={()=>setVerInformes(true)}
+            className="flex w-full items-center justify-between gap-3 rounded-2xl bg-white px-4 py-3 text-left shadow-sm ring-1 ring-pino-900/10">
+            <span className="text-sm text-pino-900"><b>Mis informes</b>
+              <span className="block text-xs text-gray-500">{porSubir.length ? `${porSubir.length} pendiente${porSubir.length > 1 ? "s" : ""} de subir a la hoja` : "Todos subidos a la hoja ✓"}</span></span>
+            <span className="rounded-full bg-esmeralda-50 px-2.5 py-1 text-xs font-bold text-pino-800">{informes.length}</span>
           </button>
         )}
         <ErroresCtx.Provider value={intento ? faltantes : {}}>
@@ -954,11 +1250,34 @@ function App() {
             <p className="text-[11px] text-gray-400">Obligatorio: al menos 1 foto como evidencia. Tómala con la cámara o elígela de la galería. {fotos.length}/{MAX_FOTOS}</p>
           </Campo>
 
-          <Campo n="12" label="Autoridad que interviene">
+          <Campo n="12" label="Videos (opcional: máx. 2, de 30 segundos)">
+            <input ref={entradaVideos} type="file" accept="video/*" className="hidden" onChange={e=>agregarVideo(e.target.files)} />
+            <div className="grid grid-cols-2 gap-2">
+              {videos.map((v, i) => (
+                <div key={v.id} className="relative aspect-video overflow-hidden rounded-xl bg-black shadow-sm ring-1 ring-esmeralda-100">
+                  <video src={v.url + "#t=0.1"} muted playsInline preload="metadata" className="h-full w-full object-cover" />
+                  <span className="absolute left-1.5 top-1.5 rounded-full bg-black/60 px-1.5 text-[11px] font-bold text-white">🎬 {i + 1} · {fmtSeg(v.dur)}</span>
+                  <span className="absolute bottom-1.5 left-1.5 rounded-full bg-black/60 px-1.5 text-[10px] text-white">{(v.blob.size / 1048576).toFixed(1)} MB</span>
+                  <button type="button" onClick={()=>quitarVideo(v.id)} aria-label="Quitar video" disabled={guardado}
+                    className="absolute right-1.5 top-1.5 grid h-6 w-6 place-items-center rounded-full bg-red-600 text-xs font-bold text-white shadow disabled:opacity-40">✕</button>
+                </div>
+              ))}
+              {videos.length < MAX_VIDEOS && !guardado && (
+                <button type="button" onClick={()=>entradaVideos.current && entradaVideos.current.click()} disabled={!!procVideo}
+                  className="flex aspect-video flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-esmeralda-500/40 bg-white text-esmeralda-600 hover:bg-esmeralda-50 disabled:opacity-60">
+                  {procVideo ? <Spinner cls="h-6 w-6" /> : <span className="text-2xl">🎬</span>}
+                  <span className="text-[11px] font-semibold">{procVideo ? `Procesando ${Math.round(procVideo.p * 100)}%` : "Agregar video"}</span>
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] text-gray-400">Si el video dura más de 30 s, eliges el tramo más importante. La app lo reduce de peso para enviarlo más rápido. {videos.length}/{MAX_VIDEOS}</p>
+          </Campo>
+
+          <Campo n="13" label="Autoridad que interviene">
             <CampoNA value={f.autoridad} onChange={v=>set("autoridad", v)} placeholder="Ej. Guardia Nacional, Policía Estatal…" />
           </Campo>
 
-          <Campo n="13" label="Número de Siniestro">
+          <Campo n="14" label="Número de Siniestro">
             <CampoNA value={f.siniestro} onChange={v=>set("siniestro", v)} placeholder="Número de siniestro de la aseguradora" numerico />
           </Campo>
         </section>
@@ -981,17 +1300,22 @@ function App() {
 
         {/* Acciones: un solo botón */}
         <section className="space-y-2.5">
-          <button onClick={guardado ? enviarActual : guardar} disabled={enviando}
+          <button onClick={()=>guardado ? enviarActual() : guardar()} disabled={enviando || !!procVideo}
             className={"flex w-full items-center justify-center gap-2 rounded-2xl py-4 text-[15px] font-bold text-white shadow-lg shadow-esmeralda-600/30 active:scale-[0.98] hover:bg-esmeralda-500 disabled:opacity-60 " +
               (!guardado && numFaltantes > 0 ? "bg-esmeralda-600/60" : "bg-esmeralda-600")}>
             {enviando
               ? <Spinner />
               : <svg className="h-5 w-5" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 00-8.6 15.1L2 22l5-1.3A10 10 0 1012 2zm0 18.2a8.2 8.2 0 01-4.2-1.2l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1112 20.2zm4.5-6.1c-.2-.1-1.5-.7-1.7-.8s-.4-.1-.6.1-.7.8-.8 1-.3.2-.5.1a6.7 6.7 0 01-3.3-2.9c-.3-.4.2-.4.7-1.4a.5.5 0 000-.5l-.8-1.8c-.2-.5-.4-.4-.6-.4h-.5a1 1 0 00-.7.3 3 3 0 00-.9 2.2 5.2 5.2 0 001.1 2.7 11.8 11.8 0 004.5 4c1.7.7 2.3.8 3.2.6a2.7 2.7 0 001.8-1.2 2.2 2.2 0 00.1-1.2c0-.1-.2-.2-.5-.3z"/></svg>}
-            {enviando ? "Guardando…" : guardado ? (enviado ? "Enviar de nuevo por WhatsApp" : "Enviar por WhatsApp") : "Guardar y enviar por WhatsApp"}
+            {enviando ? "Guardando…" : procVideo ? "Procesando video…" : guardado ? (enviado ? "Enviar de nuevo por WhatsApp" : "Enviar por WhatsApp") : "Guardar y enviar por WhatsApp"}
             {!enviando && !guardado && numFaltantes > 0 && <span className="ml-1 rounded-full bg-white/25 px-2 py-0.5 text-xs">faltan {numFaltantes}</span>}
           </button>
-          {guardado && !enviado && <p className="-mt-1 text-center text-xs font-semibold text-amber-700">Guardado con folio {folio}. Falta enviarlo por WhatsApp.</p>}
-          {guardado && enviado && <p className="-mt-1 text-center text-xs text-gray-500">✓ Enviado. Para capturar otro, usa "Limpiar formulario".</p>}
+          {guardado && regActual && (
+            <div className="rounded-2xl bg-white px-4 py-3 shadow-sm ring-1 ring-pino-900/5">
+              <p className="text-sm font-bold text-pino-900">Folio {folio}</p>
+              <EstadoInforme reg={regActual} />
+              {regActual.whatsapp && <p className="mt-2 text-xs text-gray-500">Para capturar otro, usa "Limpiar formulario".</p>}
+            </div>
+          )}
           <button onClick={()=>setConfirmar(true)} className="w-full rounded-2xl border-2 border-pino-800/20 bg-white py-3.5 text-[15px] font-semibold text-pino-800 active:scale-[0.98] hover:bg-esmeralda-50">
             Limpiar formulario
           </button>
@@ -1004,8 +1328,9 @@ function App() {
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center">
           <div className="w-full max-w-sm rounded-3xl bg-white p-6 text-center shadow-2xl">
             <div className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-esmeralda-50 text-2xl">✓</div>
-            <h3 className="mt-3 text-lg font-bold text-pino-900">Guardado con folio {folio}</h3>
+            <h3 className="mt-3 text-lg font-bold text-pino-900">Guardado con folio<span className="block break-all">{folio}</span></h3>
             <p className="mt-1 text-sm font-semibold text-amber-700">Aún falta enviarlo al grupo de WhatsApp.</p>
+            <p className="mt-1 text-xs text-gray-500">{regActual && regActual.hoja ? "✓ Ya está en la hoja." : "Se subirá solo a la hoja cuando haya conexión. No necesitas esperar."}</p>
             <button onClick={enviarActual} className="mt-5 flex w-full items-center justify-center gap-2 rounded-2xl bg-esmeralda-600 py-4 text-[15px] font-bold text-white shadow-lg hover:bg-esmeralda-500">Enviar por WhatsApp</button>
             <button onClick={copiarActual} className="mx-auto mt-3 block text-[13px] font-semibold text-pino-700 underline">Solo copiar texto</button>
             {copiado && <button onClick={()=>marcarEnviado(folio)} className="mt-3 w-full rounded-xl border border-gray-200 py-3 text-sm font-semibold text-gray-600">Ya lo pegué y lo envié</button>}
@@ -1017,18 +1342,107 @@ function App() {
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center">
           <div className="w-full max-w-sm rounded-3xl bg-white p-6 shadow-2xl">
             <h3 className="flex items-center gap-2 text-lg font-bold text-amber-700"><span className="grid h-7 w-7 place-items-center rounded-full bg-amber-400 text-white">!</span>{pendientes.length === 1 ? "Tienes un informe sin enviar" : `Tienes ${pendientes.length} informes sin enviar`}</h3>
-            <p className="mt-1 text-sm text-gray-500">Se guardó en la hoja, pero no se envió al grupo de WhatsApp.</p>
+            <p className="mt-1 text-sm text-gray-500">Se guardó, pero no se envió al grupo de WhatsApp.</p>
             <div className="mt-4 space-y-2.5">
               {pendientes.map(p => (
-                <div key={p.id} className="rounded-2xl border border-amber-200 bg-amber-50 p-3">
-                  <p className="text-sm font-bold text-pino-900">Folio {p.id} · Eco {p.eco}</p>
-                  <p className="text-xs text-gray-500">{p.fecha}</p>
+                <div key={p.folio} className="rounded-2xl border border-amber-200 bg-amber-50 p-3">
+                  <p className="break-all text-sm font-bold text-pino-900">Folio {p.folio} · Eco {p.eco}</p>
+                  <p className="text-xs text-gray-500">{p.creadoTxt}</p>
                   <button onClick={()=>enviarPendiente(p)} className="mt-2 w-full rounded-xl bg-esmeralda-600 py-2.5 text-sm font-bold text-white">Enviar ahora por WhatsApp</button>
-                  <button onClick={()=>marcarEnviado(p.id)} className="mt-1.5 w-full py-1.5 text-xs font-semibold text-gray-500 underline">Ya lo envié</button>
+                  <button onClick={()=>marcarEnviado(p.folio)} className="mt-1.5 w-full py-1.5 text-xs font-semibold text-gray-500 underline">Ya lo envié</button>
                 </div>
               ))}
             </div>
             <button onClick={()=>setVerPendientes(false)} className="mt-4 w-full rounded-xl border border-gray-200 py-3 text-sm font-semibold text-gray-600">Recordármelo después</button>
+          </div>
+        </div>
+      )}
+
+      {duplicado && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center">
+          <div className="w-full max-w-sm rounded-3xl bg-white p-6 shadow-2xl">
+            <h3 className="flex items-center gap-2 text-lg font-bold text-amber-700"><span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-amber-400 text-white">!</span>Ya existe un informe de esta unidad hoy</h3>
+            <div className="mt-3 rounded-2xl border border-amber-200 bg-amber-50 p-3">
+              <p className="break-all text-sm font-bold text-pino-900">Folio {duplicado.folio} · Eco {duplicado.eco}</p>
+              <p className="text-xs text-gray-500">Capturado el {duplicado.creadoTxt}</p>
+              <EstadoInforme reg={duplicado} />
+            </div>
+            <p className="mt-3 text-sm text-gray-600">¿Es un <b>accidente distinto</b>? Si es el mismo, no lo vuelvas a capturar.</p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button onClick={()=>setDuplicado(null)} className="rounded-xl border border-gray-200 py-3 font-semibold text-gray-600">No, es el mismo</button>
+              <button onClick={()=>guardar(true)} className="rounded-xl bg-pino-900 py-3 font-semibold text-white">Sí, es otro</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {reenvio && (
+        <div className="fixed inset-0 z-[60] flex items-end justify-center bg-black/50 p-4 sm:items-center">
+          <div className="w-full max-w-sm rounded-3xl bg-white p-6 shadow-2xl">
+            <h3 className="flex items-center gap-2 text-lg font-bold text-amber-700"><span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-amber-400 text-white">!</span>Este informe ya se envió</h3>
+            <p className="mt-2 break-all text-sm font-bold text-pino-900">Folio {reenvio.folio}</p>
+            <p className="text-sm text-gray-600">Se envió por WhatsApp el <b>{fechaCorta(reenvio.whatsappEn)}</b>. Enviarlo otra vez lo duplicaría en el grupo.</p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button onClick={()=>setReenvio(null)} className="rounded-xl border border-gray-200 py-3 font-semibold text-gray-600">No enviar</button>
+              <button onClick={()=>{ const r = reenvio; setReenvio(null); enviarRegistro(r); }} className="rounded-xl bg-pino-900 py-3 font-semibold text-white">Enviar otra vez</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {verInformes && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center" onClick={()=>setVerInformes(false)}>
+          <div className="flex max-h-[85vh] w-full max-w-sm flex-col rounded-3xl bg-white p-6 shadow-2xl" onClick={e=>e.stopPropagation()}>
+            <h3 className="text-lg font-bold text-pino-900">Mis informes</h3>
+            <p className="text-xs text-gray-500">Guardados en este celular (se borran solos 15 días después de enviarse y subirse).</p>
+            <div className="scroll-thin mt-3 flex-1 space-y-2.5 overflow-y-auto pr-1">
+              {[...informes].sort(porFecha).map(r => (
+                <div key={r.folio} className={"rounded-2xl border p-3 " + (!r.whatsapp || faltaSubir(r) ? "border-amber-200 bg-amber-50" : "border-gray-100 bg-gray-50")}>
+                  <p className="break-all text-sm font-bold text-pino-900">Folio {r.folio}</p>
+                  <p className="text-xs text-gray-500">Eco {r.eco} · {r.creadoTxt}</p>
+                  <EstadoInforme reg={r} />
+                  {!r.whatsapp && <button onClick={()=>enviarPendiente(r)} className="mt-2 w-full rounded-xl bg-esmeralda-600 py-2 text-sm font-bold text-white">Enviar por WhatsApp</button>}
+                  {!r.whatsapp && <button onClick={()=>marcarEnviado(r.folio)} className="mt-1 w-full py-1 text-xs font-semibold text-gray-500 underline">Ya lo envié</button>}
+                </div>
+              ))}
+            </div>
+            {porSubir.length > 0 && (
+              <button onClick={subirAhora} disabled={subiendo} className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-pino-900 py-3 text-sm font-semibold text-white disabled:opacity-60">
+                {subiendo && <Spinner cls="h-4 w-4" />}{subiendo ? "Subiendo…" : "Intentar subir ahora"}
+              </button>
+            )}
+            <button onClick={()=>setVerInformes(false)} className="mt-2 w-full rounded-xl border border-gray-200 py-3 text-sm font-semibold text-gray-600">Cerrar</button>
+          </div>
+        </div>
+      )}
+
+      {recorte && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-4 sm:items-center">
+          <div className="w-full max-w-sm rounded-3xl bg-white p-5 shadow-2xl">
+            <h3 className="text-lg font-bold text-pino-900">Elige los 30 segundos más importantes</h3>
+            <p className="text-xs text-gray-500">El video dura {fmtSeg(recorte.dur)}. Mueve la barra al inicio del tramo que quieres enviar.</p>
+            <video id="video-recorte" src={recorte.url} playsInline controls className="mt-3 aspect-video w-full rounded-xl bg-black"
+              onTimeUpdate={e=>{ const v = e.currentTarget; if (v.dataset.tramo === "1" && v.currentTime >= recorte.inicio + MAX_SEG) { v.pause(); v.dataset.tramo = ""; } }} />
+            <input type="range" min="0" max={Math.max(0, recorte.dur - MAX_SEG)} step="0.5" value={recorte.inicio}
+              onChange={e=>{ const ini = parseFloat(e.target.value) || 0; setRecorte(r => ({ ...r, inicio: ini })); const v = document.getElementById("video-recorte"); if (v) { v.pause(); v.currentTime = ini; } }}
+              className="mt-4 w-full accent-[#2D8FA3]" />
+            <p className="text-center text-sm font-semibold text-pino-900">Del {fmtSeg(recorte.inicio)} al {fmtSeg(recorte.inicio + MAX_SEG)}</p>
+            <button onClick={()=>{ const v = document.getElementById("video-recorte"); if (v) { v.currentTime = recorte.inicio; v.dataset.tramo = "1"; v.play().catch(()=>{}); } }}
+              className="mt-3 w-full rounded-xl border-2 border-pino-800/20 py-2.5 text-sm font-semibold text-pino-800">▶ Ver este tramo</button>
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              <button onClick={cancelarRecorte} className="rounded-xl border border-gray-200 py-3 font-semibold text-gray-600">Cancelar</button>
+              <button onClick={usarRecorte} className="rounded-xl bg-esmeralda-600 py-3 font-semibold text-white">Usar este tramo</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {procVideo && (
+        <div className="fixed inset-x-0 top-3 z-50 flex justify-center px-4">
+          <div className="w-full max-w-sm rounded-2xl bg-pino-900 px-4 py-3 text-white shadow-2xl">
+            <p className="flex items-center gap-2 text-sm font-semibold"><Spinner cls="h-4 w-4" />Preparando video… {Math.round(procVideo.p * 100)}%</p>
+            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/20"><div className="h-full bg-esmeralda-500 transition-all" style={{ width: `${Math.round(procVideo.p * 100)}%` }}></div></div>
+            <p className="mt-1.5 text-[11px] text-esmeralda-100">No salgas de la app mientras termina (tarda lo que dura el tramo).</p>
           </div>
         </div>
       )}
@@ -1071,6 +1485,10 @@ function App() {
 }
 
 ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+<script>
+  // Guarda la app en el celular para que abra sin internet
+  if ("serviceWorker" in navigator) window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
 </script>
 </body>
 </html>
