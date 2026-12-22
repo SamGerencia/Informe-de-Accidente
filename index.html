@@ -68,11 +68,13 @@ tailwind.config = { theme: { extend: { colors: {
     var q = new URLSearchParams(location.search);
     // Liga de concluir siniestro o llegada desde otra app (ya eligieron): sin aviso
     if (q.has('folio') || q.has('directo')) { av.remove(); return; }
+    // Llegada desde otra app eligiendo Informe de Accidente: se omite la naranja y se muestra la roja
+    if (q.has('rojo')) { document.getElementById('aviso-paso1').style.display = 'none'; document.getElementById('aviso-paso2-caja').style.display = ''; }
     document.body.style.overflow = 'hidden';
     document.getElementById('aviso-pre').onclick = function(){ location.href = 'https://samgerencia.github.io/Reporte-Preliminar-de-Accidente/?directo=1'; };
     document.getElementById('aviso-paso2').onclick = function(){ document.getElementById('aviso-paso1').style.display = 'none'; document.getElementById('aviso-paso2-caja').style.display = ''; };
     document.getElementById('aviso-si').onclick = function(){ av.remove(); document.body.style.overflow = ''; };
-    document.getElementById('aviso-no').onclick = function(){ location.href = 'https://samgerencia.github.io/Informe-para-solicitar-folio-de-seguridad/?directo=1'; };
+    document.getElementById('aviso-no').onclick = function(){ location.href = 'https://samgerencia.github.io/Informe-para-solicitar-folio-de-seguridad/'; };
   })();
 </script>
 
