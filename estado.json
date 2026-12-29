@@ -1,0 +1,4 @@
+{
+  "bloqueado": false,
+  "apps": { "accidente": false, "seguridad": false, "preliminar": false, "plan": false }
+}
